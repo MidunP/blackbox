@@ -13,14 +13,14 @@ No placeholder code, mock responses left in production paths, or TODO without an
 
 Status: [ ] not started, [~] in progress, [x] done and verified, [!] blocked
 
-Current phase: 0
+Current phase: 1
 Started at: 2026-12-12 12:00 IST
 Deadline: time the email arrived + 72 hours
 Behind by: your total working hours so far minus "Due by hour" for the last finished phase
 
 Phase	Outcome	Budget	Due by hour	Actual	Status
-0	Tooling and repository ready	2 h	2	0.2 h	[~]
-1	Services can be managed and are checked	6 h	8		[ ]
+0	Tooling and repository ready	2 h	2	0.3 h	[x]
+1	Services can be managed and are checked	6 h	8		[~]
 2	Incidents open and resolve	4 h	12		[ ]
 3	Suspect deploys identified	3 h	15		[ ]
 4	Interface	8 h	23		[ ]
@@ -175,7 +175,7 @@ Works when run, has a test if it contains logic, handles its error path, passes 
 Phase 0: Setup
 [ ] Install Code0, a supported coding agent CLI, and sign in to Frigga
 [x] Create the public repo, folder layout, lint, format, .env.example
-[ ] MongoDB running locally or on Atlas
+[x] MongoDB running locally or on Atlas
 
 Done when: client and server start, /api/health responds, Code0 opens the repo.
 
