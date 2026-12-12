@@ -1,0 +1,369 @@
+Blackbox: a flight recorder for web services
+
+Build plan and source of truth for this repository.
+
+0. Instructions for the coding agent
+Read this whole file and DESIGN.md before writing code.
+Work on one phase at a time. Stop at the end of each phase, report what was built, how it was verified and what is unfinished, then wait for approval.
+After each task, update the tracker (section 1) and append to docs/BUILD_LOG.md.
+Never mark a task done unless its check has actually been run. If something fails, say so.
+Do not add features, dependencies or abstractions that this plan does not call for. Propose them first.
+No placeholder code, mock responses left in production paths, or TODO without an entry in docs/LIMITATIONS.md.
+1. Progress tracker
+
+Status: [ ] not started, [~] in progress, [x] done and verified, [!] blocked
+
+Current phase: 0
+Started at: fill in
+Deadline: time the email arrived + 72 hours
+Behind by: your total working hours so far minus "Due by hour" for the last finished phase
+
+Phase	Outcome	Budget	Due by hour	Actual	Status
+0	Tooling and repository ready	2 h	2		[ ]
+1	Services can be managed and are checked	6 h	8		[ ]
+2	Incidents open and resolve	4 h	12		[ ]
+3	Suspect deploys identified	3 h	15		[ ]
+4	Interface	8 h	23		[ ]
+5	Incident Replay	4 h	27		[ ]
+6	Testing and hardening	4 h	31		[ ]
+7	Documentation, demo, submission	4 h	35		[ ]
+
+Hours are working hours, not clock hours.
+
+If behind, cut in this order: public status page, dark mode, replay autoplay (keep the scrubber), deployment to a host. Never cut tests, error handling or the README.
+
+Checkpoint at hour 15: the backend must work end to end. If it does not, drop Replay, and ship a plain incident timeline instead.
+
+2. The product
+Problem
+
+When a service fails, the first question is "what changed?" Monitoring shows that it failed. The deploy history lives somewhere else, and someone has to match timestamps by hand.
+
+Solution
+
+Blackbox checks services on a schedule, opens an incident when one fails, lists the deploys that happened just before, and lets you replay the sequence.
+
+User
+
+A developer or small team running a few APIs, without a dedicated operations team.
+
+Workflows
+Register a service: name, URL, interval, expected status, timeout.
+Watch its state and latency update live.
+Deploy: CI sends a signed webhook with the commit details.
+Incident: three consecutive failures open one; two consecutive successes resolve it.
+Investigate: see the suspect deploy and replay the timeline.
+Success criteria
+Criterion	How it is verified
+An outage is detected within 3 intervals plus one timeout	Break the demo target and compare timestamps
+One outage produces exactly one incident	Automated test, including a restart mid-outage
+The correct suspect is shown	Boundary tests at 0 and 30 minutes, and after failure start
+A new developer can run it in under 10 minutes	Fresh clone, README only
+Not in scope
+
+Multiple users or teams, email/Slack alerts, log collection, multi-region checks, automatic rollback.
+
+Honest wording
+
+The app says "suspect deploy", never "root cause". Being close in time is evidence, not proof.
+
+3. Architecture
+React (Vite) ──REST + Server-Sent Events──► Express API ──► MongoDB
+                                              ▲    │
+CI / demo target ──signed deploy webhook──────┘    └──► Scheduler ──► monitored URLs
+One Node process runs the API and the scheduler. Simple to run and explain.
+Server-Sent Events for live updates, because data only flows server to client.
+Domain logic is pure functions (no database, no HTTP), so it can be tested directly.
+Stack
+
+Node 22, Express, Mongoose, Zod (validation), React, Vite, React Router, CSS Modules with design tokens, Vitest, Supertest, mongodb-memory-server. Charts are hand-written SVG.
+
+JavaScript or TypeScript: use TypeScript only if you can explain it comfortably in an interview. Otherwise use JavaScript with JSDoc on exported functions.
+
+Layout
+server/src/
+  config/        env parsing and validation
+  models/        Mongoose schemas and indexes
+  routes/        URL to controller mapping only
+  controllers/   HTTP in and out
+  services/      database and workflow orchestration
+  domain/        pure rules: incident state, suspect selection
+  scheduler/     due-check loop
+  lib/           url guard, signatures, errors, logger
+  middleware/    auth, validation, error handler
+client/src/
+  api/  features/{services,incidents,replay}/  components/  styles/tokens.css
+demo-target/     small API that can be broken and healed
+docs/            BUILD_LOG.md  DECISIONS.md  API.md  LIMITATIONS.md  CODE0.md
+4. Data model
+Collection	Fields	Indexes
+services	name, url, intervalSec (10–3600), timeoutMs, expectedStatus, state, failStreak, successStreak, failureStart, nextCheckAt	nextCheckAt
+checks	serviceId, at, ok, statusCode, latencyMs, errorType	{serviceId, at}; TTL 30 days on at
+incidents	serviceId, status (open/resolved), startedAt, detectedAt, resolvedAt, firstError	unique on serviceId where status is open
+deploys	serviceId, commitSha, message, author, deployedAt	unique {serviceId, commitSha, deployedAt}
+
+The partial unique index makes the database itself prevent duplicate open incidents.
+
+5. Core rules
+
+State: unknown → healthy → failing → down → healthy
+
+A failure is a timeout, network error or unexpected status.
+3 consecutive failures: down, open an incident.
+startedAt is the first failed check; detectedAt is the third.
+2 consecutive successes while down: resolve.
+Fewer than 3 failures followed by success: no incident.
+
+Suspect deploy: deploys for that service with deployedAt in the 30 minutes up to startedAt. The most recent is the suspect; others are listed below it. Computed when read, so a webhook that arrives late still counts.
+
+Scheduler: every second, claim each due service with findOneAndUpdate (moving nextCheckAt forward) so a check never runs twice. Cap concurrent checks at 10. One failing check must not stop the loop.
+
+Failure modes to handle
+Case	Required behaviour
+Timeout longer than the interval	Rejected by validation (timeoutMs < intervalSec * 1000), so checks never overlap
+Process dies between saving a check and opening the incident	State update is repeatable: the next check opens it, the unique index prevents duplicates
+Server restarts during an outage	Streaks and failureStart come from the database, not memory
+Database unavailable	/api/health returns 503, scheduler logs and retries, process stays up
+Same webhook delivered twice	Second delivery returns 200 and stores nothing
+Live connection drops	Client reconnects, then refetches, so no event is silently missed
+Service deleted mid-check	Result is discarded
+6. API
+Method	Path	Auth
+GET, POST	/api/services	POST: admin
+GET, PATCH, DELETE	/api/services/:id	writes: admin
+GET	/api/services/:id/checks?from&to	
+GET	/api/incidents, /api/incidents/:id	
+GET	/api/incidents/:id/replay	
+POST	/api/deploys	HMAC signature
+GET	/api/events (SSE)	
+GET	/api/health	
+
+Errors always look like { "error": { "code", "message", "details" } }.
+
+Security
+The server fetches user-supplied URLs, so guard against SSRF: allow only http/https, do not follow redirects, and reject private, loopback and link-local addresses at DNS resolution time. ALLOW_PRIVATE_TARGETS=true permits them for local demos only.
+Writes require an admin key from the environment. The person types it into the UI and it is kept in sessionStorage. It is never put in a VITE_ variable, because those are shipped to every visitor.
+To stop DNS rebinding, connect to the same address that was validated (custom lookup on the HTTP agent).
+Webhooks are verified with HMAC-SHA256 over the raw body, compared in constant time.
+Secrets live in .env; commit only .env.example.
+7. Design
+
+DESIGN.md is the design source of truth: tokens, screens, states, wording, motion and accessibility. Run its review checklist before closing Phases 4 and 5.
+
+8. Code standards
+Controllers stay thin; rules live in domain/.
+Validate all input at the boundary with Zod.
+One central error handler; no swallowed errors.
+Names say what things are. Comments explain why, not what.
+Functions small enough to explain aloud. No file over about 250 lines without a reason.
+ESLint and Prettier pass before every commit.
+Conventional commits (feat:, fix:, test:, docs:), one logical change each. Commit as you go.
+Record each significant choice in docs/DECISIONS.md: choice, alternative, reason.
+No generated-looking work
+No comment that restates the code, no banner comments, no commented-out code.
+No wrapper, factory or interface with a single use. No utils.js dumping ground.
+No unused dependency, file or export.
+No catch that only logs and continues as if it worked.
+Tests assert behaviour that could actually break, not that a mock was called.
+README and UI use plain statements: no "seamless", "robust", "powerful", "cutting-edge", no emoji bullets.
+If you cannot explain a block of code aloud, rewrite it or delete it.
+Definition of done (every task)
+
+Works when run, has a test if it contains logic, handles its error path, passes lint, is committed, and you can explain it.
+
+9. Phases
+Phase 0: Setup
+[ ] Install Code0, a supported coding agent CLI, and sign in to Frigga
+[ ] Create the public repo, folder layout, lint, format, .env.example
+[ ] MongoDB running locally or on Atlas
+
+Done when: client and server start, /api/health responds, Code0 opens the repo.
+
+Phase 1: Services and checks
+[ ] Env validation, database connection, error handler
+[ ] Service model and CRUD with validation
+[ ] URL guard with tests
+[ ] Checker and scheduler; store results
+[ ] Demo target with /health, /break, /heal
+
+Done when: a registered service accumulates correct checks, including timeouts.
+
+Phase 2: Incidents
+[ ] State transition function, tests written first
+[ ] Open and resolve incidents
+[ ] SSE events
+
+Done when: breaking the demo target opens exactly one incident and healing resolves it.
+
+Phase 3: Deploys
+[ ] Signed webhook endpoint
+[ ] Suspect selection with boundary tests
+[ ] Demo "bad deploy" script (clearly labelled as simulated) and a sample GitHub Actions step
+
+Done when: a bad signature gets 401, and an incident shows the correct suspect.
+
+Phase 4: Interface
+[ ] Tokens and base components
+[ ] Overview, service form, service page, incident page
+[ ] Live updates, all four view states, responsive layout
+
+Done when: every workflow works by keyboard and at 375 px width.
+
+Phase 5: Replay
+[ ] Replay endpoint
+[ ] buildFrame(events, time) pure function with tests
+[ ] Scrubber, playback, synchronised chart and event list
+
+Done when: replaying a real incident matches the stored records.
+
+Phase 6: Testing
+[ ] API integration tests for main and failure paths
+[ ] Scheduler restart: no duplicate incidents
+[ ] Manual pass: database down, invalid URL, slow target, double webhook
+[ ] Fresh clone runs using only the README
+
+Done when: tests pass and known gaps are in LIMITATIONS.md.
+
+Phase 7: Submission
+[ ] README (section 11), screenshots, 2-minute demo video
+[ ] Secret scan of the full git history
+[ ] Rehearse explaining every module
+[ ] Send the repository link with at least 6 hours to spare
+10. Code0 log (docs/CODE0.md)
+
+Do these in Code0 itself. Record only what really happened, as you go.
+
+Phase	Planned task
+1	Plan and build the service API
+2	Review the incident state logic for edge cases
+4	Build one dashboard component
+5	Trace the replay feature across client and server
+6	Debug a real failing test or bug
+
+For each entry: prompt, how it helped, what I verified myself, what I changed or rejected, outcome.
+
+11. README outline
+
+Name and one-line description, screenshot, problem, features, stack, architecture diagram, setup, environment variables, run and demo steps, tests, design decisions, known limitations, AI development experience with the 3–5 Code0 tasks.
+
+Also include a short "What I'd do differently" section and only numbers you measured yourself. Keep BUILD_LOG.md dated, with your prompts as you typed them; it is your evidence of how you worked.
+
+12. Known limitations to state up front
+One server process; checks stop when it stops (free hosts that sleep will miss checks).
+Single admin key, no user accounts.
+Checks come from one location, so network trouble there looks like an outage.
+Suspects are chosen by time only.
+Checks expire after 30 days, so older incidents cannot be fully replayed.
+13. Ready to explain
+
+Why SSE over WebSockets? Why three failures? What stops duplicate incidents? How is SSRF prevented? Why verify the raw body? What breaks with two server instances? How would you scale the scheduler? Blackbox design specification
+Goal
+
+Someone who has just been told "it's down" should know what is broken, since when, and what changed within five seconds, without scrolling.
+
+The idea behind the name: a flight recorder. Quiet, precise, factual. Time is the organising element.
+
+Principles
+Principle	What it means here
+Clarity	State is written in words first; colour supports it
+Deference	No decoration competes with the data
+Hierarchy	One primary thing per screen
+Consistency	One component per job, one meaning per colour
+Calm	A healthy system looks almost plain, so a problem stands out
+Tokens
+
+Contrast was computed for text colours on both surfaces; all exceed 4.5:1.
+
+Token	Light	Dark
+--bg	#F5F5F7	#000000
+--surface	#FFFFFF	#1C1C1E
+--text	#1D1D1F	#F5F5F7
+--text-secondary	#636366	#AEAEB2
+--accent	#0066CC	#4DA3FF
+--ok	#1E7B34	#30D158
+--warn	#8A5300	#FFB340
+--down	#C4161C	#FF6961
+
+Text on an accent button is white in light mode and black in dark mode.
+
+Type: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif. Body 15/22, secondary 13/18, section 17/24 semibold, title 22/28 semibold, summary 34/41 semibold. font-variant-numeric: tabular-nums for every metric and time.
+Space: 4, 8, 16, 24, 32, 48. Content width 960 px.
+Shape: radius 10 px controls, 16 px groups. 1 px hairline separators.
+Lists over cards: related rows share one grouped surface. Do not box every item.
+Screens
+Overview
+Blackbox                                                [Add service]
+
+1 of 4 services is down
+Checkout API has been failing for 4 min
+
+┌──────────────────────────────────────────────────────────────────┐
+│ ● Down      Checkout API    ╱╲___▁▁▁   timeout     checked 6s ago│
+│ ✓ Healthy   Auth API        ▁▂▁▁▂▁▁    128 ms      checked 2s ago│
+└──────────────────────────────────────────────────────────────────┘
+
+Recent incidents
+  Today 11:42   Checkout API   ongoing
+
+Down services sort first. The whole row is one link.
+
+Incident
+‹ Checkout API
+Down for 4 min 12 s
+Started 11:42:08 · detected 11:42:28 · HTTP 500
+
+Suspect deploy                              2 min before failure
+a1f9c3e  "switch payment client"  ·  R. Kumar
+
+Replay
+[▶]  1×   11:27 ──────────────◆─────●━━━━━━━━━━━━── 11:47
+                           deploy  failure
+latency chart, same time axis
+event list, current event highlighted
+Service
+
+State and uptime for the selected range, latency chart with deploy markers, incidents, then settings. Delete sits last and asks for the service name.
+
+Status marks
+
+Shape, word and colour together: ✓ Healthy, ! Failing, ● Down, – Waiting for first check. Draw as SVG icons, not text glyphs.
+
+States and wording
+Where	State	Copy
+Overview	empty	"No services yet. Add a URL to start recording." + Add service
+Overview	all well	"All 4 services are operational"
+Any	loading	Skeleton with the final layout, only after 300 ms
+Any	error	"Couldn't load services. Check that the server is running." + Try again
+Live link lost	banner	"Live updates paused. Reconnecting…"
+Incident	no deploy	"No deploys recorded in the 30 minutes before this failure."
+Form	invalid URL	"Enter a full address, such as https://api.example.com/health"
+
+Rules: sentence case; buttons are verb + noun; errors say what happened and what to do; times are relative in lists and exact on incident pages.
+
+Interaction
+Forms validate on blur and on submit, keep entered values, and focus the first error.
+Submit buttons disable while saving.
+Live updates change values in place. Rows never reorder under the pointer; apply sorting when it leaves.
+Replay: Space plays or pauses, arrows step events, Home and End jump. The slider announces the time and state.
+Changes are announced politely with aria-live, only when a service changes state.
+Motion
+
+150 ms for hover and press, 250 ms for state changes, ease-out. No entrance animations. Nothing pulses or loops. Honour prefers-reduced-motion.
+
+Charts
+
+Hand-written SVG. One line, two or three gridlines, labelled axes with units. Failed checks are gaps with a marker, never zero latency. Deploys are labelled vertical markers. Provide the same data as a list for screen readers.
+
+Banned
+
+Purple or blue-violet gradients, glows, glass cards, emoji icons, hero banners, stat-card grids, sidebar with one item, donut charts, fake data, "Welcome back", centred body text, more than one primary button per view.
+
+Review checklist
+[ ] Five-second test: a friend can say what is broken and since when
+[ ] Greyscale screenshot: status is still readable
+[ ] Whole flow with keyboard only
+[ ] 375 px wide: no horizontal scroll
+[ ] 200% zoom stays usable
+[ ] Long names and URLs truncate with the full value available
+[ ] Empty, loading, error states all seen for real
+[ ] Nothing on screen that could be removed without losing information
